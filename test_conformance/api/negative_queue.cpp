@@ -262,27 +262,37 @@ REGISTER_TEST(negative_create_command_queue_with_properties_khr)
 REGISTER_TEST_VERSION(negative_set_default_device_command_queue, Version(2, 1))
 {
     cl_int err = 0;
+    bool supports_device_queue = true;
+    bool replaceable_default = true;
     if (get_device_cl_version(device) >= Version(3, 0))
     {
         cl_device_device_enqueue_capabilities device_capabilities = 0;
-        cl_int err = clGetDeviceInfo(
-            device, CL_DEVICE_DEVICE_ENQUEUE_CAPABILITIES,
-            sizeof(device_capabilities), &device_capabilities, nullptr);
+        err = clGetDeviceInfo(device, CL_DEVICE_DEVICE_ENQUEUE_CAPABILITIES,
+                              sizeof(device_capabilities), &device_capabilities,
+                              nullptr);
         test_error(err, "clGetDeviceInfo");
-        if (((device_capabilities & CL_DEVICE_QUEUE_REPLACEABLE_DEFAULT) == 0)
-            && ((device_capabilities & CL_DEVICE_QUEUE_SUPPORTED) == 1))
+        supports_device_queue =
+            (device_capabilities & CL_DEVICE_QUEUE_SUPPORTED) != 0;
+        replaceable_default =
+            (device_capabilities & CL_DEVICE_QUEUE_REPLACEABLE_DEFAULT) != 0;
+    }
+
+    clCommandQueueWrapper device_queue;
+    if (supports_device_queue)
+    {
+        const cl_queue_properties properties[] = {
+            CL_QUEUE_PROPERTIES,
+            CL_QUEUE_ON_DEVICE_DEFAULT | CL_QUEUE_ON_DEVICE
+                | CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE,
+            0
+        };
+        device_queue = clCreateCommandQueueWithProperties(context, device,
+                                                          properties, &err);
+        test_error(err, "clCreateCommandQueueWithProperties");
+
+        if (!replaceable_default)
         {
-            const cl_queue_properties properties[] = {
-                CL_QUEUE_PROPERTIES,
-                CL_QUEUE_ON_DEVICE_DEFAULT | CL_QUEUE_ON_DEVICE
-                    | CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE,
-                0
-            };
-            clCommandQueueWrapper cmd_queue =
-                clCreateCommandQueueWithProperties(context, device, properties,
-                                                   &err);
-            test_error(err, "clCreateCommandQueueWithProperties");
-            err = clSetDefaultDeviceCommandQueue(context, device, cmd_queue);
+            err = clSetDefaultDeviceCommandQueue(context, device, device_queue);
             test_failure_error_ret(
                 err, CL_INVALID_OPERATION,
                 "clSetDefaultDeviceCommandQueue should return "
@@ -292,59 +302,118 @@ REGISTER_TEST_VERSION(negative_set_default_device_command_queue, Version(2, 1))
         }
     }
 
-    err = clSetDefaultDeviceCommandQueue(nullptr, device, queue);
-    if (err != CL_INVALID_OPERATION && err != CL_INVALID_CONTEXT)
+    cl_command_queue test_queue = supports_device_queue
+        ? static_cast<cl_command_queue>(device_queue)
+        : queue;
+
+    err = clSetDefaultDeviceCommandQueue(nullptr, device, test_queue);
+    if (err != CL_INVALID_CONTEXT
+        && (replaceable_default || err != CL_INVALID_OPERATION)
+        && (supports_device_queue || err != CL_INVALID_COMMAND_QUEUE))
     {
-        log_error("ERROR: %s! (Got %s, expected (%s) from %s:%d)\n",
-                  "clSetDefaultDeviceCommandQueue should return "
-                  "CL_INVALID_OPERATION or CL_INVALID_CONTEXT when: \"context "
-                  "is not a valid context\" using a nullptr",
-                  IGetErrorString(err),
-                  "CL_INVALID_OPERATION or CL_INVALID_CONTEXT", __FILE__,
-                  __LINE__);
+        const char* expected = nullptr;
+        if (!supports_device_queue)
+        {
+            expected = replaceable_default
+                ? "CL_INVALID_CONTEXT or CL_INVALID_COMMAND_QUEUE"
+                : "CL_INVALID_CONTEXT, CL_INVALID_OPERATION, or "
+                  "CL_INVALID_COMMAND_QUEUE";
+        }
+        else if (!replaceable_default)
+        {
+            expected = "CL_INVALID_CONTEXT or CL_INVALID_OPERATION";
+        }
+        else
+        {
+            expected = "CL_INVALID_CONTEXT";
+        }
+        log_error(
+            "ERROR: clSetDefaultDeviceCommandQueue should return %s when: "
+            "\"context is not a valid context\" using a nullptr! (Got %s, "
+            "expected (%s) from %s:%d)\n",
+            expected, IGetErrorString(err), expected, __FILE__, __LINE__);
         return TEST_FAIL;
     }
 
-    err = clSetDefaultDeviceCommandQueue(context, nullptr, queue);
-    if (err != CL_INVALID_OPERATION && err != CL_INVALID_DEVICE)
+    // test_queue is not a valid command-queue for nullptr, so
+    // CL_INVALID_COMMAND_QUEUE is also valid.
+    err = clSetDefaultDeviceCommandQueue(context, nullptr, test_queue);
+    if (err != CL_INVALID_DEVICE && err != CL_INVALID_COMMAND_QUEUE
+        && (replaceable_default || err != CL_INVALID_OPERATION))
     {
-        log_error("ERROR: %s! (Got %s, expected (%s) from %s:%d)\n",
-                  "clSetDefaultDeviceCommandQueue should return "
-                  "CL_INVALID_OPERATION or CL_INVALID_DEVICE when: \"device "
-                  "is not a valid device\" using a nullptr",
-                  IGetErrorString(err),
-                  "CL_INVALID_OPERATION or CL_INVALID_DEVICE", __FILE__,
-                  __LINE__);
+        const char* expected = replaceable_default
+            ? "CL_INVALID_DEVICE or CL_INVALID_COMMAND_QUEUE"
+            : "CL_INVALID_DEVICE, CL_INVALID_COMMAND_QUEUE, or "
+              "CL_INVALID_OPERATION";
+        log_error(
+            "ERROR: clSetDefaultDeviceCommandQueue should return %s when: "
+            "\"device is not a valid device\" using a nullptr! (Got %s, "
+            "expected (%s) from %s:%d)\n",
+            expected, IGetErrorString(err), expected, __FILE__, __LINE__);
         return TEST_FAIL;
     }
 
     cl_device_id different_device = GetOpposingDevice(device);
     if (different_device && device != different_device)
     {
-        err = clSetDefaultDeviceCommandQueue(context, different_device, queue);
-        if (err != CL_INVALID_OPERATION && err != CL_INVALID_DEVICE)
+        cl_device_type different_device_type = 0;
+        err = clGetDeviceInfo(different_device, CL_DEVICE_TYPE,
+                              sizeof(different_device_type),
+                              &different_device_type, nullptr);
+        test_error(err, "clGetDeviceInfo");
+
+        bool different_replaceable_default = false;
+        if ((different_device_type & CL_DEVICE_TYPE_CUSTOM) == 0)
         {
-            log_error("ERROR: %s! (Got %s, expected (%s) from %s:%d)\n",
-                      "clSetDefaultDeviceCommandQueue should return "
-                      "CL_INVALID_OPERATION or CL_INVALID_DEVICE when: "
-                      "\"device is not associated with context\"",
-                      IGetErrorString(err),
-                      "CL_INVALID_OPERATION or CL_INVALID_DEVICE", __FILE__,
-                      __LINE__);
+            Version different_version = get_device_cl_version(different_device);
+            if (different_version >= Version(3, 0))
+            {
+                cl_device_device_enqueue_capabilities diff_capabilities = 0;
+                err = clGetDeviceInfo(
+                    different_device, CL_DEVICE_DEVICE_ENQUEUE_CAPABILITIES,
+                    sizeof(diff_capabilities), &diff_capabilities, nullptr);
+                test_error(err, "clGetDeviceInfo");
+                different_replaceable_default =
+                    (diff_capabilities & CL_DEVICE_QUEUE_REPLACEABLE_DEFAULT)
+                    != 0;
+            }
+            else if (different_version >= Version(2, 1))
+            {
+                different_replaceable_default = true;
+            }
+        }
+
+        // test_queue belongs to device (or is a host queue), not
+        // different_device, so CL_INVALID_COMMAND_QUEUE is also valid.
+        err = clSetDefaultDeviceCommandQueue(context, different_device,
+                                             test_queue);
+        if (err != CL_INVALID_DEVICE && err != CL_INVALID_COMMAND_QUEUE
+            && (different_replaceable_default || err != CL_INVALID_OPERATION))
+        {
+            const char* expected = different_replaceable_default
+                ? "CL_INVALID_DEVICE or CL_INVALID_COMMAND_QUEUE"
+                : "CL_INVALID_DEVICE, CL_INVALID_COMMAND_QUEUE, or "
+                  "CL_INVALID_OPERATION";
+            log_error(
+                "ERROR: clSetDefaultDeviceCommandQueue should return %s when: "
+                "\"device is not associated with context\"! (Got %s, expected "
+                "(%s) from %s:%d)\n",
+                expected, IGetErrorString(err), expected, __FILE__, __LINE__);
             return TEST_FAIL;
         }
     }
     err = clSetDefaultDeviceCommandQueue(context, device, nullptr);
-    if (err != CL_INVALID_OPERATION && err != CL_INVALID_COMMAND_QUEUE)
+    if (err != CL_INVALID_COMMAND_QUEUE
+        && (replaceable_default || err != CL_INVALID_OPERATION))
     {
+        const char* expected = replaceable_default
+            ? "CL_INVALID_COMMAND_QUEUE"
+            : "CL_INVALID_COMMAND_QUEUE or CL_INVALID_OPERATION";
         log_error(
-            "ERROR: %s! (Got %s, expected (%s) from %s:%d)\n",
-            "clSetDefaultDeviceCommandQueue should return CL_INVALID_OPERATION "
-            "or CL_INVALID_COMMAND_QUEUE when: \"command_queue is not a valid "
-            "command-queue for device\" using a nullptr",
-            IGetErrorString(err),
-            "CL_INVALID_OPERATION or CL_INVALID_COMMAND_QUEUE", __FILE__,
-            __LINE__);
+            "ERROR: clSetDefaultDeviceCommandQueue should return %s when: "
+            "\"command_queue is not a valid command-queue for device\" using a "
+            "nullptr! (Got %s, expected (%s) from %s:%d)\n",
+            expected, IGetErrorString(err), expected, __FILE__, __LINE__);
         return TEST_FAIL;
     }
 
@@ -354,29 +423,34 @@ REGISTER_TEST_VERSION(negative_set_default_device_command_queue, Version(2, 1))
             clGetDeviceInfo(device, CL_DEVICE_QUEUE_PROPERTIES,
                             sizeof(queue_properties), &queue_properties, NULL);
         test_error(err, "Unable to query CL_DEVICE_QUEUE_PROPERTIES");
+
+        cl_command_queue host_queue = queue;
+        clCommandQueueWrapper out_of_order_queue;
         if (queue_properties & CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE)
         {
             constexpr cl_queue_properties props[] = {
                 CL_QUEUE_PROPERTIES, CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE, 0
             };
-            clCommandQueueWrapper not_on_device_queue =
-                clCreateCommandQueueWithProperties(context, device, props,
-                                                   &err);
+            out_of_order_queue = clCreateCommandQueueWithProperties(
+                context, device, props, &err);
             test_error_fail(err, "clCreateCommandQueueWithProperties failed");
-            err = clSetDefaultDeviceCommandQueue(context, device,
-                                                 not_on_device_queue);
-            if (err != CL_INVALID_OPERATION && err != CL_INVALID_COMMAND_QUEUE)
-            {
-                log_error(
-                    "ERROR: %s! (Got %s, expected (%s) from %s:%d)\n",
-                    "clSetDefaultDeviceCommandQueue should return "
-                    "CL_INVALID_OPERATION or CL_INVALID_COMMAND_QUEUE when: "
-                    "\"command_queue is not a valid command-queue for "
-                    "device\" using a command queue that is not on device",
-                    IGetErrorString(err),
-                    "CL_INVALID_OPERATION or CL_INVALID_COMMAND_QUEUE",
-                    __FILE__, __LINE__);
-            }
+            host_queue = out_of_order_queue;
+        }
+
+        err = clSetDefaultDeviceCommandQueue(context, device, host_queue);
+        if (err != CL_INVALID_COMMAND_QUEUE
+            && (replaceable_default || err != CL_INVALID_OPERATION))
+        {
+            const char* expected = replaceable_default
+                ? "CL_INVALID_COMMAND_QUEUE"
+                : "CL_INVALID_COMMAND_QUEUE or CL_INVALID_OPERATION";
+            log_error("ERROR: clSetDefaultDeviceCommandQueue should return %s "
+                      "when: \"command_queue is not a valid command-queue for "
+                      "device\" using a command queue that is not on device! "
+                      "(Got %s, expected (%s) from %s:%d)\n",
+                      expected, IGetErrorString(err), expected, __FILE__,
+                      __LINE__);
+            return TEST_FAIL;
         }
     }
 
