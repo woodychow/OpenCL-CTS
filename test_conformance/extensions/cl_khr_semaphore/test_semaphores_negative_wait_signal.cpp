@@ -51,58 +51,15 @@ template <RunMode mode> struct InvalidCommandQueue : public SemaphoreTestBase
         // queue with the same associated context but different devices.
 
         // partition device and create new context if possible
-        cl_uint maxComputeUnits = 0;
-        err = clGetDeviceInfo(device, CL_DEVICE_MAX_COMPUTE_UNITS,
-                              sizeof(maxComputeUnits), &maxComputeUnits, NULL);
-        test_error(err, "Unable to get maximal number of compute units");
-
-        cl_uint maxSubDevices = 0;
-        err = clGetDeviceInfo(device, CL_DEVICE_PARTITION_MAX_SUB_DEVICES,
-                              sizeof(maxSubDevices), &maxSubDevices, NULL);
-        test_error(err, "Unable to get maximal number of sub-devices");
-
-        if (maxSubDevices < 2)
-        {
-            log_info("Can't partition device, test not supported\n");
-            return TEST_SKIPPED_ITSELF;
-        }
-
-        cl_device_partition_property partitionProp[] = {
-            CL_DEVICE_PARTITION_EQUALLY,
-            static_cast<cl_device_partition_property>(maxComputeUnits / 2), 0
-        };
-
-        cl_uint deviceCount = 0;
-        // how many sub-devices can we create?
-        err =
-            clCreateSubDevices(device, partitionProp, 0, nullptr, &deviceCount);
-        if (err != CL_SUCCESS)
-        {
-            log_info("Can't partition device, test not supported\n");
-            return TEST_SKIPPED_ITSELF;
-        }
-
-        if (deviceCount < 2)
-            test_error_ret(
-                CL_INVALID_VALUE,
-                "Multi context test for CL_INVALID_COMMAND_QUEUE not supported",
-                TEST_SKIPPED_ITSELF);
-
-        // get the list of subDevices
-        SubDevicesScopeGuarded scope_guard(deviceCount);
-        err = clCreateSubDevices(device, partitionProp, deviceCount,
-                                 scope_guard.sub_devices.data(), &deviceCount);
-        if (err != CL_SUCCESS)
-        {
-            log_info("Can't partition device, test not supported\n");
-            return TEST_SKIPPED_ITSELF;
-        }
+        SubDevicesScopeGuarded scope_guard(0);
+        err = CreateEqualSubDevices(device, scope_guard);
+        if (err != CL_SUCCESS) return err;
 
         /* Create a multi device context */
         clContextWrapper multi_device_context = clCreateContext(
-            NULL, (cl_uint)deviceCount, scope_guard.sub_devices.data(), nullptr,
-            nullptr, &err);
-        test_error_ret(err, "Unable to create testing context", CL_SUCCESS);
+            NULL, static_cast<cl_uint>(scope_guard.sub_devices.size()),
+            scope_guard.sub_devices.data(), nullptr, nullptr, &err);
+        test_error(err, "Unable to create testing context");
 
         // Create semaphore
         cl_semaphore_properties_khr sema_props[] = {
@@ -137,10 +94,19 @@ template <RunMode mode> struct InvalidCommandQueue : public SemaphoreTestBase
         }
         else
         {
+            // Create queue associated with the same context and device as
+            // semaphore
+            clCommandQueueWrapper queue_first = clCreateCommandQueue(
+                multi_device_context, scope_guard.sub_devices.front(), 0, &err);
+            test_error(err, "Could not create command queue");
+
             // Signal semaphore
-            err = clEnqueueSignalSemaphoresKHR(queue, 1, semaphore, nullptr, 0,
-                                               nullptr, nullptr);
+            err = clEnqueueSignalSemaphoresKHR(queue_first, 1, semaphore,
+                                               nullptr, 0, nullptr, nullptr);
             test_error(err, "Could not signal semaphore");
+
+            err = clFlush(queue_first);
+            test_error(err, "Could not flush command queue");
 
             // Wait semaphore
             err = clEnqueueWaitSemaphoresKHR(queue_sec, 1, semaphore, nullptr,

@@ -14,6 +14,13 @@
 // limitations under the License.
 //
 
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+#include <algorithm>
+
 #include "semaphore_base.h"
 
 #include "harness/errorHelpers.h"
@@ -358,7 +365,7 @@ struct CreateInvalidDevice : public SemaphoreTestBase
             clContextWrapper new_context = clCreateContext(
                 NULL, (cl_uint)1, scope_guard->sub_devices.data(), nullptr,
                 nullptr, &err);
-            test_error_ret(err, "Unable to create testing context", CL_SUCCESS);
+            test_error(err, "Unable to create testing context");
 
             cl_semaphore_properties_khr sema_props[] = {
                 (cl_semaphore_properties_khr)CL_SEMAPHORE_TYPE_KHR,
@@ -408,62 +415,77 @@ struct CreateImportExternalWithInvalidDevice : public SemaphoreTestBase
         }
 
         // The idea is to find two devices, one supporting cl_khr_semaphore,
-        // other not. Then create semaphore with valid device and import to new
-        // semaphore with incapable device.
-        cl_platform_id platform_id = 0;
-        cl_uint num_devices = 0;
-        // find out what platform the harness is using.
-        cl_int err =
-            clGetDeviceInfo(device, CL_DEVICE_PLATFORM, sizeof(cl_platform_id),
-                            &platform_id, nullptr);
-        test_error(err, "clGetDeviceInfo failed");
-
-        cl_uint num_platforms = 0;
-        err = clGetPlatformIDs(16, nullptr, &num_platforms);
-        test_error(err, "clGetPlatformIDs failed");
-
-        std::vector<cl_platform_id> platforms(num_platforms);
-
-        err = clGetPlatformIDs(num_platforms, platforms.data(), &num_platforms);
-        test_error(err, "clGetPlatformIDs failed");
-
-        cl_device_id invalid_device = nullptr;
-        for (int p = 0; p < (int)num_platforms; p++)
+        // including opaque FD export, and another that cannot import that FD.
+        bool can_export = false;
+        cl_int err = SupportsOpaqueFd(
+            device, CL_DEVICE_SEMAPHORE_EXPORT_HANDLE_TYPES_KHR, can_export);
+        test_error(err, "Could not query semaphore export handle types");
+        if (!can_export)
         {
-            if (platform_id == platforms[p]) continue;
+            log_info("Device cannot export opaque FDs. Skipping test.\n");
+            return TEST_SKIPPED_ITSELF;
+        }
 
-            err = clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_ALL, 0, nullptr,
-                                 &num_devices);
-            test_error(err, "clGetDeviceIDs failed");
+        // Extension function pointers are specific to the harness platform.
+        cl_platform_id platform = nullptr;
+        err = clGetDeviceInfo(device, CL_DEVICE_PLATFORM, sizeof(platform),
+                              &platform, nullptr);
+        test_error(err, "Could not query device platform");
 
-            std::vector<cl_device_id> devices(num_devices);
-            err = clGetDeviceIDs(platforms[p], CL_DEVICE_TYPE_ALL, num_devices,
-                                 devices.data(), nullptr);
-            test_error(err, "clGetDeviceIDs failed");
+        cl_uint num_devices = 0;
+        err = clGetDeviceIDs(platform, CL_DEVICE_TYPE_ALL, 0, nullptr,
+                             &num_devices);
+        test_error(err, "Could not query device count");
+        std::vector<cl_device_id> devices(num_devices);
+        err = clGetDeviceIDs(platform, CL_DEVICE_TYPE_ALL, num_devices,
+                             devices.data(), nullptr);
+        test_error(err, "Could not enumerate devices");
 
-            // try to find invalid device
-            for (auto did : devices)
-            {
-                if (!is_extension_available(did, "cl_khr_semaphore"))
-                {
-                    invalid_device = did;
-                    break;
-                }
-            }
+        const cl_context_properties props[] = {
+            CL_CONTEXT_PLATFORM,
+            reinterpret_cast<cl_context_properties>(platform), 0
+        };
+        cl_device_id invalid_device = nullptr;
+        clContextWrapper invalid_device_context;
+        for (auto candidate : devices)
+        {
+            if (candidate == device) continue;
+            cl_bool available = CL_FALSE;
+            err = clGetDeviceInfo(candidate, CL_DEVICE_AVAILABLE,
+                                  sizeof(available), &available, nullptr);
+            test_error(err, "Could not query device availability");
+            if (!available) continue;
 
-            if (invalid_device != nullptr) break;
+            // The API and property must be supported. Only the import of
+            // this handle type should be unsupported.
+            if (!is_extension_available(candidate, "cl_khr_semaphore")
+                || !is_extension_available(candidate,
+                                           "cl_khr_external_semaphore")
+                || !is_extension_available(
+                    candidate, "cl_khr_external_semaphore_opaque_fd"))
+                continue;
+
+            bool can_import = false;
+            err = SupportsOpaqueFd(candidate,
+                                   CL_DEVICE_SEMAPHORE_IMPORT_HANDLE_TYPES_KHR,
+                                   can_import);
+            test_error(err, "Could not query semaphore import handle types");
+            if (can_import) continue;
+
+            invalid_device_context =
+                clCreateContext(props, 1, &candidate, nullptr, nullptr, &err);
+            if (err == CL_DEVICE_NOT_AVAILABLE) continue;
+            test_error(err, "Unable to create testing context");
+            invalid_device = candidate;
+            break;
         }
 
         if (invalid_device == nullptr)
         {
-            log_info("Can't find needed resources. Skipping test.\n");
+            log_info("No suitable device without opaque FD import support. "
+                     "Skipping test.\n");
             return TEST_SKIPPED_ITSELF;
         }
-
-        // Create ooo queue
-        clCommandQueueWrapper queue = clCreateCommandQueue(
-            context, device, CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE, &err);
-        test_error(err, "Could not create command queue");
 
         // Create semaphore
         cl_semaphore_properties_khr sema_1_props[] = {
@@ -479,28 +501,21 @@ struct CreateImportExternalWithInvalidDevice : public SemaphoreTestBase
             clCreateSemaphoreWithPropertiesKHR(context, sema_1_props, &err);
         test_error(err, "Could not create semaphore");
 
-        // Signal semaphore
-        clEventWrapper signal_event;
-        err = clEnqueueSignalSemaphoresKHR(queue, 1, semaphore, nullptr, 0,
-                                           nullptr, &signal_event);
-        test_error(err, "Could not signal semaphore");
-
-        // Extract sync fd
+        // Opaque FDs share the payload by reference, so no signal is needed.
         int handle = -1;
-        size_t handle_size;
+        size_t handle_size = 0;
         err = clGetSemaphoreHandleForTypeKHR(
             semaphore, device, CL_SEMAPHORE_HANDLE_OPAQUE_FD_KHR,
             sizeof(handle), &handle, &handle_size);
         test_error(err, "Could not extract semaphore handle");
-        test_assert_error(sizeof(handle) == handle_size, "Invalid handle size");
         test_assert_error(handle >= 0, "Invalid handle");
+        if (handle_size != sizeof(handle))
+        {
+            CloseFd(handle);
+            test_fail("Invalid handle size\n");
+        }
 
-        /* Create invalid device context */
-        clContextWrapper invalid_device_context =
-            clCreateContext(NULL, 1, &invalid_device, nullptr, nullptr, &err);
-        test_error_ret(err, "Unable to create testing context", CL_SUCCESS);
-
-        // Create semaphore from sync fd
+        // Import the opaque FD on the device that cannot import it.
         cl_semaphore_properties_khr sema_2_props[] = {
             (cl_semaphore_properties_khr)CL_SEMAPHORE_TYPE_KHR,
             (cl_semaphore_properties_khr)CL_SEMAPHORE_TYPE_BINARY_KHR,
@@ -515,11 +530,43 @@ struct CreateImportExternalWithInvalidDevice : public SemaphoreTestBase
 
         semaphore_second = clCreateSemaphoreWithPropertiesKHR(
             invalid_device_context, sema_2_props, &err);
+        // Only a successful import transfers ownership to OpenCL.
+        if (err != CL_SUCCESS) CloseFd(handle);
         test_failure_error(
             err, CL_INVALID_DEVICE,
             "Unexpected clCreateSemaphoreWithPropertiesKHR return");
 
         return TEST_PASS;
+    }
+
+    static cl_int SupportsOpaqueFd(cl_device_id dev, cl_device_info param,
+                                   bool &supported)
+    {
+        size_t size = 0;
+        cl_int err = clGetDeviceInfo(dev, param, 0, nullptr, &size);
+        if (err != CL_SUCCESS) return err;
+        supported = false;
+        if (size == 0) return CL_SUCCESS;
+
+        using HandleType = cl_external_semaphore_handle_type_khr;
+        test_assert_error(size % sizeof(HandleType) == 0,
+                          "Invalid semaphore handle type list size");
+        std::vector<HandleType> types(size / sizeof(HandleType));
+        err = clGetDeviceInfo(dev, param, size, types.data(), nullptr);
+        if (err != CL_SUCCESS) return err;
+        supported = std::find(types.begin(), types.end(),
+                              CL_SEMAPHORE_HANDLE_OPAQUE_FD_KHR)
+            != types.end();
+        return CL_SUCCESS;
+    }
+
+    static void CloseFd(int fd)
+    {
+#if defined(_WIN32)
+        _close(fd);
+#else
+        close(fd);
+#endif
     }
 
     clSemaphoreWrapper semaphore_second = nullptr;
@@ -716,6 +763,7 @@ REGISTER_TEST_VERSION(semaphores_negative_create_invalid_device, Version(1, 2))
 REGISTER_TEST_VERSION(semaphores_negative_create_import_invalid_device,
                       Version(1, 2))
 {
+    REQUIRE_EXTENSION("cl_khr_external_semaphore");
     return MakeAndRunTest<CreateImportExternalWithInvalidDevice>(
         device, context, queue, num_elements);
 }

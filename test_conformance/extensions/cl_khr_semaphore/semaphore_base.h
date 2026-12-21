@@ -192,4 +192,102 @@ int MakeAndRunTest(cl_device_id device, cl_context context,
     return status;
 }
 
+inline cl_int CreateEqualSubDevices(cl_device_id device,
+                                    SubDevicesScopeGuarded &scope_guard)
+{
+    size_t propSize = 0;
+    cl_int err = clGetDeviceInfo(device, CL_DEVICE_PARTITION_PROPERTIES, 0,
+                                 nullptr, &propSize);
+    test_error(err, "Unable to query CL_DEVICE_PARTITION_PROPERTIES size");
+    test_assert_error(
+        propSize % sizeof(cl_device_partition_property) == 0,
+        "CL_DEVICE_PARTITION_PROPERTIES size is not a multiple of "
+        "sizeof(cl_device_partition_property)");
+
+    bool supportsEqually = false;
+    if (propSize >= sizeof(cl_device_partition_property))
+    {
+        std::vector<cl_device_partition_property> props(
+            propSize / sizeof(cl_device_partition_property));
+        err = clGetDeviceInfo(device, CL_DEVICE_PARTITION_PROPERTIES, propSize,
+                              props.data(), nullptr);
+        test_error(err, "Unable to query CL_DEVICE_PARTITION_PROPERTIES");
+        for (cl_device_partition_property prop : props)
+        {
+            if (prop == CL_DEVICE_PARTITION_EQUALLY)
+            {
+                supportsEqually = true;
+                break;
+            }
+        }
+    }
+    if (!supportsEqually)
+    {
+        log_info("Device does not support CL_DEVICE_PARTITION_EQUALLY, "
+                 "test not supported\n");
+        return TEST_SKIPPED_ITSELF;
+    }
+
+    cl_uint maxSubDevices = 0;
+    err = clGetDeviceInfo(device, CL_DEVICE_PARTITION_MAX_SUB_DEVICES,
+                          sizeof(maxSubDevices), &maxSubDevices, nullptr);
+    test_error(err, "Unable to get maximal number of sub-devices");
+    if (maxSubDevices < 2)
+    {
+        log_info("Device supports fewer than 2 sub-devices, "
+                 "test not supported\n");
+        return TEST_SKIPPED_ITSELF;
+    }
+
+    cl_uint maxComputeUnits = 0;
+    err = clGetDeviceInfo(device, CL_DEVICE_MAX_COMPUTE_UNITS,
+                          sizeof(maxComputeUnits), &maxComputeUnits, nullptr);
+    test_error(err, "Unable to get maximal number of compute units");
+    if (maxComputeUnits < 2)
+    {
+        log_info("Device has fewer than 2 compute units, test not supported\n");
+        return TEST_SKIPPED_ITSELF;
+    }
+
+    cl_device_partition_property partitionProp[] = {
+        CL_DEVICE_PARTITION_EQUALLY,
+        static_cast<cl_device_partition_property>(maxComputeUnits / 2), 0
+    };
+
+    cl_uint deviceCount = 0;
+    err = clCreateSubDevices(device, partitionProp, 0, nullptr, &deviceCount);
+    if (err == CL_DEVICE_PARTITION_FAILED)
+    {
+        log_info("Can't partition device, test not supported\n");
+        return TEST_SKIPPED_ITSELF;
+    }
+    test_error(err, "Unable to query sub-device count");
+
+    if (deviceCount < 2)
+    {
+        log_info("Fewer than 2 sub-devices created, test not supported\n");
+        return TEST_SKIPPED_ITSELF;
+    }
+
+    std::vector<cl_device_id> sub_devices(deviceCount, nullptr);
+    err = clCreateSubDevices(device, partitionProp, deviceCount,
+                             sub_devices.data(), &deviceCount);
+    if (err == CL_DEVICE_PARTITION_FAILED)
+    {
+        log_info("Can't partition device, test not supported\n");
+        return TEST_SKIPPED_ITSELF;
+    }
+    test_error(err, "Unable to create sub-devices");
+
+    sub_devices.resize(deviceCount);
+    scope_guard.sub_devices = std::move(sub_devices);
+    if (scope_guard.sub_devices.size() < 2)
+    {
+        log_info("Fewer than 2 sub-devices created, test not supported\n");
+        return TEST_SKIPPED_ITSELF;
+    }
+
+    return CL_SUCCESS;
+}
+
 #endif // CL_KHR_SEMAPHORE_BASE_H

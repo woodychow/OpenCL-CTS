@@ -185,48 +185,15 @@ struct SemaphoreMultiDeviceContextQueries : public SemaphoreTestBase
     cl_int Run() override
     {
         // partition device and create new context if possible
-        cl_uint maxComputeUnits = 0;
-        cl_int err =
-            clGetDeviceInfo(device, CL_DEVICE_MAX_COMPUTE_UNITS,
-                            sizeof(maxComputeUnits), &maxComputeUnits, NULL);
-        test_error(err, "Unable to get maximal number of compute units");
-
-        cl_device_partition_property partitionProp[] = {
-            CL_DEVICE_PARTITION_EQUALLY,
-            static_cast<cl_device_partition_property>(maxComputeUnits / 2), 0
-        };
-
-        cl_uint deviceCount = 0;
-        // how many sub-devices can we create?
-        err =
-            clCreateSubDevices(device, partitionProp, 0, nullptr, &deviceCount);
-        if (err != CL_SUCCESS)
-        {
-            log_info("Can't partition device, test not supported\n");
-            return TEST_SKIPPED_ITSELF;
-        }
-
-        if (deviceCount < 2)
-            test_error_ret(
-                CL_INVALID_VALUE,
-                "Multi context test for CL_INVALID_PROPERTY not supported",
-                TEST_SKIPPED_ITSELF);
-
-        // get the list of subDevices
-        SubDevicesScopeGuarded scope_guard(deviceCount);
-        err = clCreateSubDevices(device, partitionProp, deviceCount,
-                                 scope_guard.sub_devices.data(), &deviceCount);
-        if (err != CL_SUCCESS)
-        {
-            log_info("Can't partition device, test not supported\n");
-            return TEST_SKIPPED_ITSELF;
-        }
+        SubDevicesScopeGuarded scope_guard(0);
+        cl_int err = CreateEqualSubDevices(device, scope_guard);
+        if (err != CL_SUCCESS) return err;
 
         /* Create a multi device context */
         clContextWrapper multi_device_context = clCreateContext(
-            NULL, (cl_uint)deviceCount, scope_guard.sub_devices.data(), nullptr,
-            nullptr, &err);
-        test_error_ret(err, "Unable to create testing context", CL_SUCCESS);
+            NULL, static_cast<cl_uint>(scope_guard.sub_devices.size()),
+            scope_guard.sub_devices.data(), nullptr, nullptr, &err);
+        test_error(err, "Unable to create testing context");
 
         cl_semaphore_properties_khr sema_props[] = {
             (cl_semaphore_properties_khr)CL_SEMAPHORE_TYPE_KHR,
